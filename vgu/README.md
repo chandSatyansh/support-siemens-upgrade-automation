@@ -32,7 +32,7 @@ Hosts that do **not** need it:
 | File | Purpose |
 |---|---|
 | `ubuntu22_vgpu_configure.sh` | Official patch script from the Confluence page. Patches one host |
-| `vgpu_pf_patch_fleet.sh` | Optional fleet wrapper. Discovers hosts, derives PFs over SSH, dry-runs by default |
+| `vgpu_pf_patch_fleet.sh` | Fleet wrapper. Classifies every host from the API, dry-runs by default, patches through the official script |
 
 ## Prerequisites
 
@@ -43,7 +43,7 @@ Hosts that do **not** need it:
 | Admin keystone token for the region | see Step 1 |
 | `openstack` CLI configured for the region (Placement check) | `openstack resource provider list -f value -c name \| head` |
 | kubectl access to the management cluster (only to read the admin password) | `kubectl -n $NS get secret keystone-keystone-admin` |
-| SSH to hypervisors (only for host verification or the fleet wrapper) | `ssh pf9@<host> hostname` |
+| SSH to hypervisors (only for the optional host verification in Step 7) | `ssh pf9@<host> hostname` |
 
 zsh note: interactive zsh does not treat `#` as a comment. Run `setopt interactivecomments` first, or do not paste comment lines.
 
@@ -175,31 +175,50 @@ curl -sk -H "X-Auth-Token: $AUTH_TOKEN" "https://$FQDN/resmgr/v1/hosts/<host-uui
 
 Re-run Step 4 for the patched hosts once hostagent has converged. The vGPU RP count must not drop. If it drops, stop and investigate before patching the next host.
 
-## Fleet wrapper (optional, needs SSH)
+## Fleet wrapper (recommended for many hosts)
 
-`vgpu_pf_patch_fleet.sh` automates discovery and patching across a region. It derives PFs and per-PF profiles from the host over SSH (sysfs and `mdevctl`), so it can handle multi-profile hosts the official script cannot.
+`vgpu_pf_patch_fleet.sh` does Steps 2 to 6 and 8 to 9 for a whole region in one run, from the API only (no SSH). For the actual change it calls the official `ubuntu22_vgpu_configure.sh`, so the PUT is exactly the one from the Confluence page.
+
+Run it only after the DU and the target hosts are on 2026.8.
 
 ```bash
 export AUTH_TOKEN=$(openstack token issue -f value -c id)
 ./vgpu_pf_patch_fleet.sh <du-fqdn>
-./vgpu_pf_patch_fleet.sh <du-fqdn> --host <host-uuid>
-./vgpu_pf_patch_fleet.sh <du-fqdn> --host <host-uuid> --apply --orig ./ubuntu22_vgpu_configure.sh
+./vgpu_pf_patch_fleet.sh <du-fqdn> --hosts <uuid1>,<uuid2>
+./vgpu_pf_patch_fleet.sh <du-fqdn> --hosts <uuid1> --apply
 ```
 
-The first two are dry runs (whole region, one host). The third patches one host through the official script.
+The first two are dry runs (whole region, selected hosts). The third patches the selected host. Patch one host first, verify, then the rest.
 
-Options: `--apply` (write), `--host <uuid>` (one host), `--ssh-user <user>` (default `pf9`), `--orig <path>` (send the PUT through the official script, single-profile hosts only). Env: `TARGET_VER` (default `2026.8`).
-
-Output: `vgpu_pf_patch_<fqdn>_<ts>/report.csv` plus per-host `before.json`, `host.txt`, `proposed_mdev_config.json`, `after.json`.
-
-| Status | Meaning |
+| Option | Meaning |
 |---|---|
-| SKIP | No `mdev_config`, or already PF-aware |
-| BLOCKED | `role_status` not ok, SSH failed, or pf9-ostackhost not on `TARGET_VER` |
-| MANUAL | A PF cannot be mapped to exactly one profile |
-| DRYRUN | Proposed `mdev_config` shown, nothing written |
-| PATCHED | PUT done and re-GET confirms `pf_address` on every entry |
-| FAILED | PUT non-2xx or verification failed |
+| `--hosts <uuid,...>` | Limit to these host UUIDs |
+| `--apply` | Run the official script for every PATCH host (it is given the yes confirmation automatically) |
+| `--orig <path>` | Path to `ubuntu22_vgpu_configure.sh` (default: same directory as the fleet script) |
+| `--no-placement` | Continue if Placement cannot be queried. Not recommended: STOP detection is off |
+
+How each host is classified:
+
+| Action | When |
+|---|---|
+| PATCH | `mdev_config` set, no `pf_address`, one profile, PF found in `gpu_info`, PF count matches `total_gpu_count`, vGPU RPs > 0 |
+| SKIP | Already PF-aware, or no profile assigned and 0 vGPU RPs |
+| STOP | vGPU RPs exist but `mdev_config` is empty (vGPU configured outside resmgr). Raise with Engineering |
+| MANUAL | More than one profile, partial `pf_address`, no PF in `gpu_info`, PF count mismatch, or `mdev_config` set with 0 vGPU RPs |
+
+Hosts with no GPU and no `mdev_config` are not listed.
+
+Output (in `vgpu_pf_patch_<fqdn>_<ts>/`, excluded from git):
+
+| File | Content |
+|---|---|
+| `report.tsv` | One row per GPU host: model, PF, `mdev_config`, vGPU RPs, action, reason |
+| `<host>.before.json` | resmgr role config before |
+| `<host>.proposed.json` | `mdev_config` the patch should produce |
+| `<host>.patch.log` | Official script output (`--apply`) |
+| `<host>.after.json` | resmgr role config after (`--apply`) |
+
+After `--apply` each host prints `PATCHED` (after matches proposed), `CHECK` (PUT done but after differs from proposed) or `FAILED` (see the patch log). Re-run without `--apply`: patched hosts move to SKIP (already PF-aware). Then re-run Step 4 to confirm the vGPU RP count did not drop.
 
 ## Example: disw-eu-snn-lab
 
