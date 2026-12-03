@@ -7,6 +7,9 @@
 #
 # Per host (resmgr API + Placement, no SSH):
 #   PF            = gpu_info entry with is_virtualfunction == true
+#                   fallback 1: only PFs listed, count == total_gpu_count, all end in :00.0
+#                   fallback 2: cards listed but none flagged -> bus of the Placement vGPU RPs,
+#                               must be a card listed in gpu_info and carry max_instances RPs per card
 #   mdev_config   = resmgr pf9-ostackhost-neutron role
 #   vGPU RPs      = Placement providers named <hostname>_pci_*
 #
@@ -28,7 +31,7 @@
 # Requires: curl, jq, openstack CLI authenticated to the region (for Placement).
 set -euo pipefail
 
-usage() { sed -n '2,30p' "$0"; exit 1; }
+usage() { sed -n '2,33p' "$0"; exit 1; }
 FQDN="${1:-}"; [[ -z "$FQDN" || "$FQDN" == -* ]] && usage; shift
 APPLY=0; NOPL=0; HOSTS=""; ORIG="$(cd "$(dirname "$0")" && pwd)/ubuntu22_vgpu_configure.sh"
 while [[ $# -gt 0 ]]; do
@@ -65,6 +68,7 @@ SEL=$(jq -c --arg r "$ROLE" --arg hs "$HOSTS" '
            elif ($f|length) > 0 and ($f|length) == (.gpu_count // -1) and all($f[]; endswith(":00.0"))
              then . + {pfs: $f, pfsrc: "only PFs listed"}
            else . + {pfs: [], pfsrc: "undetermined"} end
+         | .pci_all = [.pci[].a]
          | del(.pci)]' <<<"$ALL")
 echo "Hosts with $ROLE: $(jq length <<<"$SEL")"
 
@@ -128,14 +132,33 @@ while read -r h; do
   fi
   if jq -e 'all(.[]; has("pf_address"))' >/dev/null <<<"$cfg"; then rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" SKIP "already PF-aware"; continue; fi
   if jq -e 'any(.[]; has("pf_address"))' >/dev/null <<<"$cfg"; then rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" MANUAL "some entries have pf_address, some do not"; continue; fi
-  if [[ $npf -eq 0 ]]; then rep "$id" "$hn" "$model" "-" "$mc" "$rps" MANUAL "PF not determinable from gpu_info ($pfsrc)"; continue; fi
-  if [[ "$gc" != "?" && "$gc" != "$npf" ]]; then rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" MANUAL "PF count $npf != total_gpu_count $gc"; continue; fi
+  # Fallback: gpu_info lists the cards but flags none of them (and total_gpu_count can be wrong).
+  # Take the PF from the bus in the Placement vGPU RP names (<hostname>_pci_<dom>_<bus>_<dev>_<fn>),
+  # and accept it only if that address is also one of the cards listed in gpu_info.
+  ppf="[]"
+  if [[ $npf -eq 0 && $PLACEMENT -eq 1 ]]; then
+    ppf=$(jq -c --arg p "${hn}_pci_" '[.[].name | select(startswith($p)) | ltrimstr($p) | split("_") | select(length==4)
+            | "\(.[0]):\(.[1]):00.0"] | group_by(.) | map({pf: .[0], n: length})' "$OUT/placement_rps.json")
+    if [[ $(jq length <<<"$ppf") -gt 0 ]] && jq -e --argjson l "$(jq -c '.pci_all' <<<"$h")" 'all(.[]; .pf as $p | $l | index($p))' >/dev/null <<<"$ppf"; then
+      pfs=$(jq -r 'map(.pf) | join(",")' <<<"$ppf"); npf=$(jq length <<<"$ppf")
+      pfsrc="Placement RP bus ($(jq -r 'map("\(.pf)=\(.n) RPs") | join(", ")' <<<"$ppf")), gpu_info unflagged"
+    elif [[ $(jq length <<<"$ppf") -gt 0 ]]; then
+      pfsrc="$pfsrc; Placement RP bus $(jq -r 'map(.pf) | join(",")' <<<"$ppf") not among gpu_info cards"
+    fi
+  fi
+  if [[ $npf -eq 0 ]]; then rep "$id" "$hn" "$model" "-" "$mc" "$rps" MANUAL "PF not determinable from gpu_info or Placement ($pfsrc)"; continue; fi
+  # total_gpu_count is not trusted when the PF came from Placement (it was wrong on the hosts this fallback is for)
+  if [[ "$pfsrc" != Placement* && "$gc" != "?" && "$gc" != "$npf" ]]; then rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" MANUAL "PF count $npf != total_gpu_count $gc"; continue; fi
   if [[ $(jq '[.[].name] | unique | length' <<<"$cfg") -ne 1 ]]; then rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" MANUAL "more than one profile, official script uses only the first"; continue; fi
   if [[ "$rps" != "n/a" && $rps -eq 0 ]]; then rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" MANUAL "mdev_config set but 0 vGPU RPs in Placement"; continue; fi
 
   name=$(jq -r '.[0].name' <<<"$cfg"); max=$(jq -r '.[0].max_instances' <<<"$cfg")
+  # Placement-derived PF: every card must carry exactly max_instances vGPU RPs
+  if [[ "$pfsrc" == Placement* ]] && ! jq -e --arg m "$max" 'all(.[]; (.n|tostring) == $m)' >/dev/null <<<"$ppf"; then
+    rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" MANUAL "RPs per card ($(jq -r 'map("\(.pf)=\(.n)") | join(",")' <<<"$ppf")) != max_instances $max"; continue
+  fi
   jq -n --arg n "$name" --arg m "$max" --arg p "$pfs" '[$p | split(",")[] | {name:$n, max_instances:$m, pf_address:.}]' > "$OUT/${hn}.proposed.json"
-  rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" PATCH "pf from gpu_info: $pfsrc -> $(jq -c . "$OUT/${hn}.proposed.json")"
+  rep "$id" "$hn" "$model" "$pfs" "$mc" "$rps" PATCH "pf from $pfsrc -> $(jq -c . "$OUT/${hn}.proposed.json")"
   printf '%s\t%s\t%s\n' "$id" "$hn" "$pfs" >> "$PLAN"
 done < <(jq -c '.[]' <<<"$SEL")
 
